@@ -62,6 +62,23 @@
 
 namespace mooncake {
 
+// Experimental (kv-offload L1, 2026-12-09): bytes whose memory replica is
+// pinned by an in-flight offload_on_evict copy. That memory is already on its
+// way out, so the eviction trigger should not count it as pressure; otherwise
+// a new round queues another share every 10 ms until offloads land.
+static std::atomic<uint64_t> g_experimental_offload_pinned_bytes{0};
+static void ExperimentalReleaseOffloadPin(uint64_t bytes) {
+    uint64_t cur = g_experimental_offload_pinned_bytes.load(std::memory_order_relaxed);
+    while (!g_experimental_offload_pinned_bytes.compare_exchange_weak(
+        cur, cur > bytes ? cur - bytes : 0, std::memory_order_relaxed)) {
+    }
+}
+static bool ExperimentalPinnedTrigger() {
+    static const bool on =
+        std::getenv("MOONCAKE_EXPERIMENTAL_COUNT_OFFLOAD_PROGRESS") != nullptr;
+    return on;
+}
+
 namespace {
 
 uint64_t SaturatingMultiply(uint64_t lhs, uint64_t rhs) {
@@ -2229,6 +2246,7 @@ void MasterService::EraseMetadata(
         if (source != nullptr) {
             source->dec_refcnt();
         }
+        ExperimentalReleaseOffloadPin(metadata.TotalLength());
         state.offloading_task.reset();
 
         // The mailbox entry must be dropped too, otherwise the next
@@ -8365,6 +8383,7 @@ auto MasterService::OffloadObjectHeartbeat(const UUID& client_id,
                 if (source) {
                     source->dec_refcnt();
                 }
+                ExperimentalReleaseOffloadPin(accessor.Get().TotalLength());
                 offloading_task.reset();
             }
         }
@@ -8456,6 +8475,7 @@ auto MasterService::NotifyOffloadSuccess(
                     if (source != nullptr) {
                         source->dec_refcnt();
                     }
+                    ExperimentalReleaseOffloadPin(accessor.Get().TotalLength());
                     offloading_task.reset();
                     MasterMetricManager::instance().inc_offload_failed(
                         UuidToString(client_id));
@@ -8510,6 +8530,7 @@ auto MasterService::NotifyOffloadSuccess(
                     if (source != nullptr) {
                         source->dec_refcnt();
                     }
+                    ExperimentalReleaseOffloadPin(obj_metadata.TotalLength());
                     offloading_task.reset();
 
                     if (!segment_mounted) {
@@ -8711,6 +8732,7 @@ bool MasterService::CancelQueuedOffloadTask(ObjectMetadata& metadata,
     }
     MasterMetricManager::instance().inc_offload_cancelled(
         UuidToString(mirror_clients[0]));
+    ExperimentalReleaseOffloadPin(metadata.TotalLength());
     offloading_task.reset();
     return true;
 }
@@ -9669,6 +9691,22 @@ void MasterService::EvictionThreadFunc() {
 
         const auto now = std::chrono::system_clock::now();
         double used_ratio = segment_manager_.GetMemoryUsage().used_ratio();
+        if (ExperimentalPinnedTrigger()) {
+            const auto usage = segment_manager_.GetMemoryUsage();
+            const uint64_t pinned = g_experimental_offload_pinned_bytes.load(
+                std::memory_order_relaxed);
+            // Safety: above the midpoint between the watermark and full, use
+            // the raw ratio so allocation never waits on in-flight offloads.
+            const double hard =
+                eviction_high_watermark_ratio_ +
+                0.5 * (1.0 - eviction_high_watermark_ratio_);
+            if (usage.capacity_bytes > 0 && used_ratio <= hard) {
+                const double pinned_ratio =
+                    static_cast<double>(pinned) /
+                    static_cast<double>(usage.capacity_bytes);
+                used_ratio = std::max(0.0, used_ratio - pinned_ratio);
+            }
+        }
         if (used_ratio > eviction_high_watermark_ratio_ ||
             (need_mem_eviction_ && eviction_ratio_ > 0.0)) {
             LOG(INFO) << "[EVICT-TRIGGER] memory_ratio=" << used_ratio
@@ -9948,6 +9986,7 @@ void MasterService::DiscardExpiredProcessingReplicas(
         }
         LOG(WARNING) << "Offloading task expired for key: " << key
                      << " tenant=" << tenant_id;
+        ExperimentalReleaseOffloadPin(accessor.Get().TotalLength());
         task.reset();
     }
 
@@ -10038,6 +10077,8 @@ void MasterService::BatchEvict(double evict_ratio_target,
         eviction::Scope::All(),
         eviction::ObjectGoal{.target_ratio = evict_ratio_target,
                              .min_ratio = evict_ratio_lowerbound});
+    g_experimental_offload_pinned_bytes.fetch_add(report.offload_bytes,
+                                                  std::memory_order_relaxed);
     const bool made_progress = report.MadeProgress() || released_discarded > 0;
     if (allocation_pressure && !report.stopped && !made_progress &&
         report.filed > 0) {
