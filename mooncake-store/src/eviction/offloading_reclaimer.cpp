@@ -39,6 +39,32 @@ struct ExperimentalSkipOffloadRegistry {
         if (initialized && write_time == last_write_time && size == last_size) {
             return;
         }
+        // Experimental (2026-12-09): the mark file is append-only during a
+        // run. Read only what was appended, up to the last complete line, so
+        // a large mark set is not re-parsed on every eviction.
+        if (initialized && size > last_size) {
+            std::ifstream tail(path, std::ios::binary);
+            if (!tail) return;
+            tail.seekg(static_cast<std::streamoff>(last_size));
+            std::string chunk(static_cast<size_t>(size - last_size), '\0');
+            tail.read(chunk.data(), static_cast<std::streamsize>(chunk.size()));
+            chunk.resize(static_cast<size_t>(tail.gcount()));
+            const auto end = chunk.rfind('\n');
+            if (end == std::string::npos) return;
+            size_t start = 0;
+            while (start <= end) {
+                size_t nl = chunk.find('\n', start);
+                std::string k = chunk.substr(start, nl - start);
+                if (!k.empty() && k.back() == '\r') k.pop_back();
+                if (!k.empty() && cancelled_keys.find(k) == cancelled_keys.end()) {
+                    active_keys.insert(std::move(k));
+                }
+                start = nl + 1;
+            }
+            last_size += end + 1;
+            last_write_time = write_time;
+            return;
+        }
         std::ifstream input(path);
         if (!input) return;
         std::unordered_set<std::string> refreshed;

@@ -7,6 +7,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <cstdlib>
 #include <utility>
 
 namespace mooncake {
@@ -61,6 +62,8 @@ class Evictor::Pass {
           filed_(cursor_->Total()),
           evicted_before_(report.evicted_objects),
           released_before_(report.released_bytes),
+          queued_before_(report.Count(Outcome::kOffloadQueued)),
+          queued_bytes_before_(report.offload_bytes),
           aim_(aim),
           report_(report),
           now_(now) {}
@@ -106,8 +109,20 @@ class Evictor::Pass {
     using Entry = metadata::EvictionIndex::Entry;
 
     [[nodiscard]] bool Met(bool fallback) const {
-        return aim_.Met(filed_, report_.evicted_objects - evicted_before_,
-                        report_.released_bytes - released_before_, fallback);
+        // Experimental (kv-offload L1, 2026-12-09): with offload_on_evict an
+        // object queued for offload keeps its memory until the copy lands, so
+        // it releases 0 bytes now and never counts toward the goal; a run then
+        // queues every lease-expired object (write-through). When enabled,
+        // count queued offloads as progress so a run queues only its share.
+        static const bool count_offload =
+            std::getenv("MOONCAKE_EXPERIMENTAL_COUNT_OFFLOAD_PROGRESS") != nullptr;
+        uint64_t evicted = report_.evicted_objects - evicted_before_;
+        uint64_t released = report_.released_bytes - released_before_;
+        if (count_offload) {
+            evicted += report_.Count(Outcome::kOffloadQueued) - queued_before_;
+            released += report_.offload_bytes - queued_bytes_before_;
+        }
+        return aim_.Met(filed_, evicted, released, fallback);
     }
 
     // Reclaims the object `hold` holds, met on the walk in `entry` or, with
@@ -194,6 +209,8 @@ class Evictor::Pass {
     const uint64_t filed_;
     const uint64_t evicted_before_;
     const uint64_t released_before_;
+    const uint64_t queued_before_;
+    const uint64_t queued_bytes_before_;
     const Aim& aim_;
     Report& report_;
     const Clock::time_point now_;
