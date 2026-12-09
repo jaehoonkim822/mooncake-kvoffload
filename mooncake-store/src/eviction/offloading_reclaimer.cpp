@@ -121,7 +121,7 @@ tl::expected<Effect, ErrorCode> OffloadingReclaimer::Apply(
                   << " memory_replicas_after=" << memory_after
                   << " disk_replicas_before=" << disk_before
                   << " disk_replicas_after=" << disk_after
-                  << " released_bytes="
+                  << " effect_released_bytes="
                   << (effect ? effect->released_bytes : 0)
                   << " needs_teardown="
                   << (effect ? effect->needs_teardown : false)
