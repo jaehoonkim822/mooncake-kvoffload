@@ -95,6 +95,10 @@ bool IsExperimentalSkipOffloadKey(const std::string& key) {
 }
 }  // namespace
 
+bool IsExperimentalSkipOffloadMarked(const std::string& key) {
+    return IsExperimentalSkipOffloadKey(key);
+}
+
 bool CancelExperimentalSkipOffloadOnRead(const std::string& key) {
     auto& registry = SkipOffloadRegistry();
     std::lock_guard<std::mutex> lock(registry.mutex);
