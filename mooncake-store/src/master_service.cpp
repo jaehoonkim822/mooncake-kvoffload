@@ -194,7 +194,11 @@ struct MasterService::MemoryEviction {
                 return tl::make_unexpected(
                     eviction::SkipReason::kExternalEvict);
             }
-            if (service_.IsSoftPinActive(candidate.metadata, candidate.now)) {
+            // Experimental (kv-offload L1, 2026-12-09): a key the client marked
+            // as superseded is dead; holding it under its soft pin until the
+            // TTL ends wastes the pinned capacity, so it is not deferred.
+            if (service_.IsSoftPinActive(candidate.metadata, candidate.now) &&
+                !eviction::IsExperimentalSkipOffloadMarked(candidate.key)) {
                 if (!allow_soft_pinned_) {
                     return tl::make_unexpected(
                         eviction::SkipReason::kSoftPinned);
