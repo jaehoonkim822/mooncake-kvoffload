@@ -97,11 +97,39 @@ tl::expected<Effect, ErrorCode> OffloadingReclaimer::Apply(
         return inner_.Apply(ns, hold, plan, so_far);
     }
     // Diagnostic-only key filter for an isolated L1 admission experiment.
-    // The normal memory eviction proceeds, but the selected object is not
-    // queued for a local-disk replica.
+    // The inner reclaimer still decides which memory replicas are released;
+    // record that result because a skip-branch hit alone does not prove the
+    // source replica was retained or removed.
     if (IsExperimentalSkipOffloadKey(hold.key())) {
         LOG(INFO) << "[EXPERIMENTAL-SKIP-OFFLOAD-HIT] key=" << hold.key();
-        return inner_.Apply(ns, hold, plan, so_far);
+        const auto memory_before = metadata.CountReplicas(
+            [](const Replica& replica) { return replica.is_memory_replica(); });
+        const auto disk_before = metadata.CountReplicas(
+            [](const Replica& replica) {
+                return replica.is_local_disk_replica();
+            });
+        auto effect = inner_.Apply(ns, hold, plan, so_far);
+        const auto memory_after = metadata.CountReplicas(
+            [](const Replica& replica) { return replica.is_memory_replica(); });
+        const auto disk_after = metadata.CountReplicas(
+            [](const Replica& replica) {
+                return replica.is_local_disk_replica();
+            });
+        LOG(INFO) << "[EXPERIMENTAL-SKIP-OFFLOAD-RESULT] key=" << hold.key()
+                  << " planned_release_count=" << plan.release.size()
+                  << " memory_replicas_before=" << memory_before
+                  << " memory_replicas_after=" << memory_after
+                  << " disk_replicas_before=" << disk_before
+                  << " disk_replicas_after=" << disk_after
+                  << " released_bytes="
+                  << (effect ? effect->released_bytes : 0)
+                  << " needs_teardown="
+                  << (effect ? effect->needs_teardown : false)
+                  << " outcome="
+                  << (effect ? static_cast<int>(effect->outcome) : -1)
+                  << " error_code="
+                  << (effect ? 0 : static_cast<int>(effect.error()));
+        return effect;
     }
     if (options_.force_evict && static_cast<long>(so_far.Count(
                                     Outcome::kOffloadQueued)) >= options_.cap) {
