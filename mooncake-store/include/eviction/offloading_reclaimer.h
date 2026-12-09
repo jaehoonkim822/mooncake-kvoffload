@@ -30,6 +30,9 @@
 namespace mooncake {
 namespace eviction {
 
+// Diagnostic-only cancellation hook for the isolated L1 offload experiment.
+bool CancelExperimentalSkipOffloadOnRead(const std::string& key);
+
 // Where offloads are queued.
 class OffloadQueue {
    public:

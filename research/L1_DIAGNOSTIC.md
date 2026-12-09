@@ -25,7 +25,8 @@ or production configuration.
 - q14 lifecycle/cancel diagnostic: source patch and run evidence are in
   `results/e7/mooncake/l1_cancel_on_read_stream036_20261209/` in the parent
   repository. The binary reported the same upstream base with the dynamic
-  lifecycle variant.
+  lifecycle variant. The archived patch includes the required public
+  declaration in `mooncake-store/include/eviction/offloading_reclaimer.h`.
 - Both experiments ran on host `dsksi320` (155). Their detailed settings and
   limitations are recorded in the run manifests and analysis files.
 
