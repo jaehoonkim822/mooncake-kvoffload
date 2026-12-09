@@ -1,11 +1,85 @@
 #include "eviction/offloading_reclaimer.h"
 
+#include <glog/logging.h>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <mutex>
+#include <system_error>
+#include <string>
+#include <unordered_set>
 #include <utility>
 
 #include "object_runtime_state.h"
 
 namespace mooncake {
 namespace eviction {
+namespace {
+struct ExperimentalSkipOffloadRegistry {
+    std::mutex mutex;
+    std::filesystem::file_time_type last_write_time{};
+    uintmax_t last_size{0};
+    bool initialized{false};
+    std::unordered_set<std::string> active_keys;
+    std::unordered_set<std::string> cancelled_keys;
+
+    void Refresh() {
+        const char* path =
+            std::getenv("MOONCAKE_EXPERIMENTAL_SKIP_OFFLOAD_KEYS_FILE");
+        if (path == nullptr || *path == '\0') {
+            active_keys.clear();
+            initialized = true;
+            return;
+        }
+        std::error_code error;
+        const auto write_time = std::filesystem::last_write_time(path, error);
+        if (error) return;
+        const auto size = std::filesystem::file_size(path, error);
+        if (error) return;
+        if (initialized && write_time == last_write_time && size == last_size) {
+            return;
+        }
+        std::ifstream input(path);
+        if (!input) return;
+        std::unordered_set<std::string> refreshed;
+        std::string key;
+        while (std::getline(input, key)) {
+            if (!key.empty() && key.back() == '\r') key.pop_back();
+            if (!key.empty() && cancelled_keys.find(key) == cancelled_keys.end()) {
+                refreshed.insert(std::move(key));
+            }
+        }
+        active_keys.swap(refreshed);
+        last_write_time = write_time;
+        last_size = size;
+        initialized = true;
+    }
+};
+
+ExperimentalSkipOffloadRegistry& SkipOffloadRegistry() {
+    static ExperimentalSkipOffloadRegistry registry;
+    return registry;
+}
+
+bool IsExperimentalSkipOffloadKey(const std::string& key) {
+    auto& registry = SkipOffloadRegistry();
+    std::lock_guard<std::mutex> lock(registry.mutex);
+    registry.Refresh();
+    return registry.active_keys.find(key) != registry.active_keys.end();
+}
+}  // namespace
+
+bool CancelExperimentalSkipOffloadOnRead(const std::string& key) {
+    auto& registry = SkipOffloadRegistry();
+    std::lock_guard<std::mutex> lock(registry.mutex);
+    registry.Refresh();
+    const auto erased = registry.active_keys.erase(key);
+    if (erased != 0) {
+        registry.cancelled_keys.insert(key);
+        LOG(INFO) << "[EXPERIMENTAL-CANCEL-OFFLOAD-ON-READ] key=" << key;
+    }
+    return erased != 0;
+}
 
 tl::expected<Effect, ErrorCode> OffloadingReclaimer::Apply(
     metadata::Namespace& ns, const route::WriteGuard& hold, const Plan& plan,
@@ -20,6 +94,13 @@ tl::expected<Effect, ErrorCode> OffloadingReclaimer::Apply(
     }
     // The replica an offload in flight pinned keeps the data until it lands.
     if (hold.state().offloading_task()) {
+        return inner_.Apply(ns, hold, plan, so_far);
+    }
+    // Diagnostic-only key filter for an isolated L1 admission experiment.
+    // The normal memory eviction proceeds, but the selected object is not
+    // queued for a local-disk replica.
+    if (IsExperimentalSkipOffloadKey(hold.key())) {
+        LOG(INFO) << "[EXPERIMENTAL-SKIP-OFFLOAD-HIT] key=" << hold.key();
         return inner_.Apply(ns, hold, plan, so_far);
     }
     if (options_.force_evict && static_cast<long>(so_far.Count(
