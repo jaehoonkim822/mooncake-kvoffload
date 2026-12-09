@@ -27,9 +27,12 @@ class Reclaimer {
         metadata::Namespace& ns, const route::WriteGuard& hold,
         const Plan& plan, const Report& so_far) = 0;
     // Tears down the object `hold` holds, which reclaiming left with nothing
-    // valid, under the lock Apply ran under.
+    // valid, under the lock Apply ran under. `effect` keeps the detached
+    // replicas alive so teardown can publish their former media after the
+    // object's metadata no longer contains them.
     virtual void TearDown(metadata::Namespace& ns,
-                          const route::WriteGuard& hold) = 0;
+                          const route::WriteGuard& hold,
+                          const Effect& effect) = 0;
 
    protected:
     ~Reclaimer() = default;

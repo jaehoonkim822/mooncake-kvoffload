@@ -64,8 +64,9 @@ class OffloadingReclaimer final : public Reclaimer {
                                           const Plan& plan,
                                           const Report& so_far) override;
     void TearDown(metadata::Namespace& ns,
-                  const route::WriteGuard& hold) override {
-        inner_.TearDown(ns, hold);
+                  const route::WriteGuard& hold,
+                  const Effect& effect) override {
+        inner_.TearDown(ns, hold, effect);
     }
 
    private:

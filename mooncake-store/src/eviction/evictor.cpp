@@ -147,7 +147,7 @@ class Evictor::Pass {
             observer->OnApplied(view, *effect);
         }
         if (effect->needs_teardown) {
-            evictor_.reclaimer_.TearDown(ns_, hold);
+            evictor_.reclaimer_.TearDown(ns_, hold, *effect);
         }
         return std::move(effect->detached);
     }
