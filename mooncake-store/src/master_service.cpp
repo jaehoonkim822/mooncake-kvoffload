@@ -4773,6 +4773,8 @@ auto MasterService::ReadReplicaList(const TenantId& tenant_id,
         return tl::make_unexpected(ErrorCode::REPLICA_IS_NOT_READY);
     }
 
+    eviction::CancelExperimentalSkipOffloadOnRead(key);
+
     // TODO: NoF SSD support (ranhaojia)
     if (replica_list[0].is_memory_replica()) {
         MasterMetricManager::instance().inc_mem_cache_hit_nums();
