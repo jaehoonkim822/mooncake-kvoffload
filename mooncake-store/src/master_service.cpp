@@ -248,8 +248,15 @@ struct MasterService::MemoryEviction {
             bool had_cpu = false;
             bool had_disk = false;
             for (const Replica& replica : effect.detached) {
-                had_cpu = had_cpu || replica.is_memory_replica();
-                had_disk = had_disk || replica.is_nof_replica() ||
+                // Match KvMediaForMetadata: only completed replicas with a
+                // valid allocator handle were ever announced as stored.
+                if (!replica.is_completed()) continue;
+                had_cpu = had_cpu ||
+                          (replica.is_memory_replica() &&
+                           !replica.has_invalid_mem_handle());
+                had_disk = had_disk ||
+                           (replica.is_nof_replica() &&
+                            !replica.has_invalid_nof_handle()) ||
                            replica.is_disk_replica() ||
                            replica.is_local_disk_replica() ||
                            replica.is_dfs_replica();
