@@ -5,6 +5,7 @@
 
 #include <chrono>
 #include <condition_variable>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -16,6 +17,11 @@
 #include <vector>
 
 #include <unistd.h>
+
+#if defined(MOONCAKE_ENABLE_KV_EVENTS) && MOONCAKE_ENABLE_KV_EVENTS
+#include <msgpack.hpp>
+#include <zmq.h>
+#endif
 
 #include "ha/kv/ha_kv_backend.h"
 #include "ha/oplog/oplog_batch_storage.h"
@@ -277,6 +283,107 @@ TEST_F(MasterServiceEvictScenarioTest, EvictsExactOldestObjectsAtLowRatio) {
         .Then(IndexedObjects(0, kExpectedEvicted).DoNotExist())
         .Then(IndexedObjects(kExpectedEvicted, kObjectCount).AreReadable());
 }
+
+#if defined(MOONCAKE_ENABLE_KV_EVENTS) && MOONCAKE_ENABLE_KV_EVENTS
+TEST_F(MasterServiceEvictScenarioTest,
+       FinalCpuReplicaEvictionPublishesOneRemovedEvent) {
+    const std::string key = Key(0);
+    const std::string endpoint =
+        "ipc:///tmp/mooncake_evict_events_" + std::to_string(::getpid()) +
+        "_" + std::to_string(std::chrono::steady_clock::now()
+                                 .time_since_epoch()
+                                 .count());
+    void* context = zmq_ctx_new();
+    ASSERT_NE(context, nullptr);
+    void* subscriber = zmq_socket(context, ZMQ_SUB);
+    ASSERT_NE(subscriber, nullptr);
+    const int receive_timeout_ms = 2000;
+    ASSERT_EQ(zmq_setsockopt(subscriber, ZMQ_RCVTIMEO, &receive_timeout_ms,
+                             sizeof(receive_timeout_ms)),
+              0);
+    ASSERT_EQ(zmq_setsockopt(subscriber, ZMQ_SUBSCRIBE, "", 0), 0);
+
+    auto receive_payload = [&](msgpack::object_handle* payload) {
+        std::vector<std::string> frames;
+        while (true) {
+            zmq_msg_t message;
+            if (zmq_msg_init(&message) != 0) return false;
+            if (zmq_msg_recv(&message, subscriber, 0) < 0) {
+                zmq_msg_close(&message);
+                return false;
+            }
+            const auto* bytes =
+                static_cast<const char*>(zmq_msg_data(&message));
+            frames.emplace_back(bytes, bytes + zmq_msg_size(&message));
+            const int more = zmq_msg_more(&message);
+            zmq_msg_close(&message);
+            if (!more) break;
+        }
+        if (frames.size() != 3) return false;
+        *payload = msgpack::unpack(frames[2].data(), frames[2].size());
+        return true;
+    };
+    auto field = [](const msgpack::object& event, const std::string& name)
+        -> const msgpack::object* {
+        if (event.type != msgpack::type::MAP) return nullptr;
+        for (uint32_t i = 0; i < event.via.map.size; ++i) {
+            const auto& entry = event.via.map.ptr[i];
+            if (entry.key.type == msgpack::type::STR &&
+                std::string(entry.key.via.str.ptr,
+                            entry.key.via.str.size) == name) {
+                return &entry.val;
+            }
+        }
+        return nullptr;
+    };
+    auto string_field = [&](const msgpack::object& event,
+                            const std::string& name) {
+        const auto* value = field(event, name);
+        if (value == nullptr || value->type != msgpack::type::STR) {
+            return std::string{};
+        }
+        return std::string(value->via.str.ptr, value->via.str.size);
+    };
+
+    auto config = EvictConfig();
+    config.enable_kv_events = true;
+    config.kv_events_bind_endpoint = endpoint;
+    config.kv_events_backend_id = "evict-scenario-test";
+    config.kv_events_emit_object_key = true;
+    {
+        MasterScenario scenario("final CPU replica removal event", config);
+        scenario.Given(MemoryNode("memory").Capacity(256 * 1024 * 1024))
+            .Given(IndexedObjects(0, 1)
+                       .Size(kObjectSize)
+                       .CompleteOn("memory")
+                       .ExpiredFrom(ExpiredBase()));
+        ASSERT_EQ(zmq_connect(subscriber, endpoint.c_str()), 0);
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        scenario.When(EvictMemory(1.0)).Then(Object(key).DoesNotExist());
+
+        msgpack::object_handle removed;
+        ASSERT_TRUE(receive_payload(&removed));
+        ASSERT_EQ(removed.get().type, msgpack::type::ARRAY);
+        ASSERT_GE(removed.get().via.array.size, 2u);
+        const auto& removed_events = removed.get().via.array.ptr[1];
+        ASSERT_EQ(removed_events.type, msgpack::type::ARRAY);
+        ASSERT_EQ(removed_events.via.array.size, 1u);
+        const auto& removed_event = removed_events.via.array.ptr[0];
+        EXPECT_EQ(string_field(removed_event, "event_type"), "removed");
+        EXPECT_EQ(string_field(removed_event, "medium"), "cpu");
+        EXPECT_EQ(string_field(removed_event, "object_key"), key);
+
+        int short_timeout_ms = 100;
+        ASSERT_EQ(zmq_setsockopt(subscriber, ZMQ_RCVTIMEO, &short_timeout_ms,
+                                 sizeof(short_timeout_ms)),
+                  0);
+        msgpack::object_handle extra;
+        EXPECT_FALSE(receive_payload(&extra));
+    }
+    zmq_close(subscriber);
+    zmq_ctx_destroy(context);
+}
+#endif
 
 // A put of an object the store already holds renews its lease, as a read does:
 // the oldest object, put again, is no longer the first to go.

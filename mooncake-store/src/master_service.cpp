@@ -263,8 +263,29 @@ struct MasterService::MemoryEviction {
         }
 
         void TearDown(metadata::Namespace& ns,
-                      const route::WriteGuard& hold) override {
-            service_.EraseMetadata(ns, hold, EraseMode::kFull);
+                      const route::WriteGuard& hold,
+                      const eviction::Effect& effect) override {
+            std::vector<std::string> previous_media_hint;
+            bool had_cpu = false;
+            bool had_disk = false;
+            for (const Replica& replica : effect.detached) {
+                // Match KvMediaForMetadata: only completed replicas with a
+                // valid allocator handle were ever announced as stored.
+                if (!replica.is_completed()) continue;
+                had_cpu = had_cpu ||
+                          (replica.is_memory_replica() &&
+                           !replica.has_invalid_mem_handle());
+                had_disk = had_disk ||
+                           (replica.is_nof_replica() &&
+                            !replica.has_invalid_nof_handle()) ||
+                           replica.is_disk_replica() ||
+                           replica.is_local_disk_replica() ||
+                           replica.is_dfs_replica();
+            }
+            if (had_cpu) previous_media_hint.emplace_back("cpu");
+            if (had_disk) previous_media_hint.emplace_back("disk");
+            service_.EraseMetadata(ns, hold, EraseMode::kFull,
+                                   previous_media_hint);
         }
 
        private:
@@ -337,7 +358,8 @@ struct MasterService::MemoryEviction {
 
         // The durable finalize tears the object down, so Apply never asks.
         void TearDown(metadata::Namespace& ns,
-                      const route::WriteGuard& hold) override {
+                      const route::WriteGuard& hold,
+                      const eviction::Effect&) override {
             service_.EraseMetadata(ns, hold, EraseMode::kFull);
         }
 
@@ -455,8 +477,9 @@ struct MasterService::KvcsDfsEviction {
         }
 
         void TearDown(metadata::Namespace& ns,
-                      const route::WriteGuard& hold) override {
-            metadata_.TearDown(ns, hold);
+                      const route::WriteGuard& hold,
+                      const eviction::Effect& effect) override {
+            metadata_.TearDown(ns, hold, effect);
         }
 
         size_t TakeFailures() { return std::exchange(failures_, 0); }
@@ -1822,7 +1845,7 @@ void MasterService::EvictManagedWeightMembersToCold(
                                        "cpu", metadata, tenant_id);
         }
         if (effect->needs_teardown) {
-            reclaimer.TearDown(*ns, *hold);
+            reclaimer.TearDown(*ns, *hold, *effect);
         }
         detached = std::move(effect->detached);
     }

@@ -101,6 +101,10 @@ add_ha_test(master_service_evict_scenario_test
             master_service_evict_scenario_test.cpp)
 target_link_libraries(master_service_evict_scenario_test
                       PRIVATE master_service_test_dsl)
+if(ENABLE_KV_EVENTS)
+  target_compile_definitions(master_service_evict_scenario_test
+                             PRIVATE MOONCAKE_ENABLE_KV_EVENTS=1)
+endif()
 add_store_test(master_service_scenario_test master_service_scenario_test.cpp)
 target_link_libraries(master_service_scenario_test
                       PRIVATE master_service_test_dsl)

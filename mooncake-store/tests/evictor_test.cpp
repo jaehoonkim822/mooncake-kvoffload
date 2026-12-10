@@ -90,8 +90,10 @@ class FakeReclaimer final : public eviction::Reclaimer {
     }
 
     void TearDown(metadata::Namespace&,
-                  const route::WriteGuard& hold) override {
+                  const route::WriteGuard& hold,
+                  const eviction::Effect& effect) override {
         torn_down.push_back(hold.key());
+        teardown_detached_counts.push_back(effect.detached.size());
         hold.TearDown();
     }
 
@@ -100,6 +102,7 @@ class FakeReclaimer final : public eviction::Reclaimer {
     size_t applies = 0;
     std::vector<std::string> applied;
     std::vector<std::string> torn_down;
+    std::vector<size_t> teardown_detached_counts;
 };
 
 class RecordingObserver final : public eviction::EvictionObserver {
@@ -216,6 +219,8 @@ TEST_F(EvictorTest, EachNamespaceGivesUpItsOwnShare) {
                                     reclaimer_.applied.end()),
               (std::set<std::string>{"a1", "a2", "b1", "b2"}));
     EXPECT_EQ(reclaimer_.torn_down, reclaimer_.applied);
+    EXPECT_EQ(reclaimer_.teardown_detached_counts,
+              (std::vector<size_t>{1, 1, 1, 1}));
     EXPECT_EQ(report.filed, 8u);
     EXPECT_EQ(report.evicted_objects, 4u);
     EXPECT_EQ(report.released_bytes, 4u * 128);
